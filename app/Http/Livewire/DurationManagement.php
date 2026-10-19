@@ -6,6 +6,7 @@ use Livewire\WithPagination;
 use Livewire\Component;
 use Illuminate\Support\Str;
 use App\Models\Duration;
+use Exception;
 
 class DurationManagement extends Component
 {
@@ -36,7 +37,7 @@ class DurationManagement extends Component
     {
         $this->validate([
             'item' => ['required'],
-            'duration' => ['required', 'unique:durations,duration', 'min:1', 'max:50']
+            'duration' => ['required','min:1', 'max:50']
         ]);
         try{
         Duration::create([
