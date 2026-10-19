@@ -170,4 +170,15 @@ class PaystackService
 
         return $missing;
     }
+
+    /**
+     * Look up a transaction by reference. Returns Paystack's `data` block
+     * (status: success | abandoned | failed | ongoing ...), or null if Paystack has no such reference.
+     */
+    public function verifyTransaction(string $reference): ?array
+    {
+        $response = $this->client()->get(self::BASE_URL . '/transaction/verify/' . rawurlencode($reference));
+
+        return $response->successful() && ($response->json('status') ?? false) ? $response->json('data') : null;
+    }
 }

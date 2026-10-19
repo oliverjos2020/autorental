@@ -145,124 +145,13 @@ class BookingAPIController extends Controller
                     'type' => $request->type
                 ]);
 
-                // Create transaction record with PENDING status
-                $transaction = Transaction::create([
-                    'booking_order_id' => $bookingOrder->id,
-                    'transaction_id' => 'TXN_' . $bookingOrder->id . '_' . time(),
-                    'transaction_desc' => 'Vehicle Booking Payment - ' . $bookingOrder->vehicle->vehicleMake . ' ' . $bookingOrder->vehicle->vehicleModel,
-                    'user_id' => $request->user_id,
-                    'amount' => $split['total'] / 100, // booking amount + VAT
-                    'response_code' => '99',
-                    'response_message' => 'Pending',
-                    'raw_json' => json_encode(['status' => 'pending']),
-                    'status' => 'pending'
-                ]);
- 
-                // Initialize Paystack payment with split
-                try {
-                    $paystackData = $paystack->initializeSplitTransaction(
-                        $request->user()->email ?? $user->email,
-                        $split,
-                        $transaction->transaction_id,
-                        [
-                            'booking_order_id' => $bookingOrder->id,
-                            'transaction_id' => $transaction->id,
-                            'user_id' => $request->user_id,
-                            'vehicle_id' => $request->vehicle_id
-                        ]
-                    );
-
-                    // Paystack rejects the split when it doesn't know one of the subaccounts.
-                    // Find out which one, repair the car owner's if we can, otherwise say what to fix.
-                    if (($paystackData['status'] ?? false) !== true && stripos($paystackData['message'] ?? '', 'subaccount') !== false) {
-                        $missing = $paystack->missingSubaccounts($split);
-
-                        if (isset($missing['car_owner']) && $getCarOwner->bank_code && $getCarOwner->account_number) {
-                            try {
-                                $newCode = $paystack->createSubaccount(
-                                    $getCarOwner->business_name ?: $getCarOwner->name,
-                                    $getCarOwner->bank_code,
-                                    // account_number is stored as an integer, which drops leading zeros; NUBANs are always 10 digits
-                                    str_pad((string) $getCarOwner->account_number, 10, '0', STR_PAD_LEFT)
-                                );
-                                Log::warning('Re-created missing Paystack subaccount for car owner', [
-                                    'user_id' => $getCarOwner->id, 'old' => $missing['car_owner'], 'new' => $newCode,
-                                ]);
-                                $getCarOwner->update(['account_code' => $newCode]);
-                                unset($missing['car_owner']);
-
-                                if (!$missing) {
-                                    $split = $paystack->buildSplit((float) $request->amount, $newCode);
-                                    $paystackData = $paystack->initializeSplitTransaction(
-                                        $request->user()->email ?? $user->email,
-                                        $split,
-                                        $transaction->transaction_id,
-                                        [
-                                            'booking_order_id' => $bookingOrder->id,
-                                            'transaction_id' => $transaction->id,
-                                            'user_id' => $request->user_id,
-                                            'vehicle_id' => $request->vehicle_id
-                                        ]
-                                    );
-                                }
-                            } catch (Exception $e) {
-                                Log::error('Could not re-create car owner subaccount', ['user_id' => $getCarOwner->id, 'error' => $e->getMessage()]);
-                            }
-                        }
-
-                        if ($missing) {
-                            $labels = [
-                                'association' => 'ASSOCIATION_SUBACCOUNT_CODE',
-                                'app' => 'APP_SUBACCOUNT_CODE',
-                                'car_owner' => "car owner #{$getCarOwner->id}'s account_code",
-                            ];
-                            $details = [];
-                            foreach ($missing as $name => $code) {
-                                $details[] = "{$labels[$name]} ({$code})";
-                            }
-                            Log::error('Paystack subaccounts not found', ['missing' => $missing]);
-                            $transaction->update(['status' => 'failed', 'response_message' => 'Subaccount not found']);
-
-                            return response()->json([
-                                'responseCode' => 400,
-                                'responseMessage' => 'Failed to initialize payment',
-                                'error' => 'Paystack does not recognise: ' . implode(', ', $details)
-                                    . '. Check these codes exist under the same Paystack key (test/live) the app is using.'
-                            ], 400);
-                        }
-                    }
-
-                    if (($paystackData['status'] ?? false) === true) {
-                        return response()->json([
-                            'responseCode' => 201,
-                            'responseMessage' => 'Booking created. Proceed to payment.',
-                            'data' => [
-                                'booking_order' => $bookingOrder,
-                                'transaction' => $transaction,
-                                'payment' => [
-                                    'amount' => $split['base'] / 100,
-                                    'vat' => $split['vat'] / 100,
-                                    'total' => $split['total'] / 100,
-                                    'authorization_url' => $paystackData['data']['authorization_url'],
-                                    'access_code' => $paystackData['data']['access_code'],
-                                    'reference' => $paystackData['data']['reference']
-                                ]
-                            ]
-                        ], 201);
-                    } else {
-                        return response()->json([
-                            'responseCode' => 400,
-                            'responseMessage' => 'Failed to initialize payment',
-                            'error' => $paystackData['message'] ?? 'Unknown error'
-                        ], 400);
-                    }
-                } catch (Exception $e) {
-                    return response()->json([
-                        'responseCode' => 422,
-                        'responseMessage' => 'Error initializing payment',
-                        'error' => $e->getMessage()
-                    ], 422);
-                }
+                return $this->startPayment(
+                    $bookingOrder,
+                    $getCarOwner,
+                    $user,
+                    $split,
+                    'Booking created. Proceed to payment.'
+                );
             } else if ($request->type == 'ehailing') {
 
                 $request->validate([
@@ -357,6 +246,229 @@ class BookingAPIController extends Controller
 
             }
 
+        } catch (ValidationException $e) {
+            return response()->json([
+                'errors' => $e->errors(),
+                'responseCode' => 422,
+            ], 422);
+        }
+    }
+
+    /**
+     * Create a transaction record for a booking, initialize it on Paystack with the
+     * 3-way split + VAT, and build the response the mobile app expects. Shared by
+     * booking() and pay().
+     */
+    private function startPayment(BookingOrder $bookingOrder, User $carOwner, User $customer, array $split, string $message)
+    {
+        $paystack = new PaystackService();
+
+        $transaction = Transaction::create([
+            'booking_order_id' => $bookingOrder->id,
+            'transaction_id' => 'TXN_' . $bookingOrder->id . '_' . time(),
+            'transaction_desc' => 'Vehicle Booking Payment - ' . $bookingOrder->vehicle->vehicleMake . ' ' . $bookingOrder->vehicle->vehicleModel,
+            'user_id' => $bookingOrder->user_id,
+            'amount' => $split['total'] / 100, // booking amount + VAT
+            'response_code' => '99',
+            'response_message' => 'Pending',
+            'raw_json' => json_encode(['status' => 'pending']),
+            'status' => 'pending'
+        ]);
+
+        $initialize = fn (array $split) => $paystack->initializeSplitTransaction(
+            $customer->email,
+            $split,
+            $transaction->transaction_id,
+            [
+                'booking_order_id' => $bookingOrder->id,
+                'transaction_id' => $transaction->id,
+                'user_id' => $bookingOrder->user_id,
+                'vehicle_id' => $bookingOrder->vehicle_id
+            ]
+        );
+
+        try {
+            $paystackData = $initialize($split);
+
+            // Paystack rejects the split when it doesn't know one of the subaccounts.
+            // Find out which one, repair the car owner's if we can, otherwise say what to fix.
+            if (($paystackData['status'] ?? false) !== true && stripos($paystackData['message'] ?? '', 'subaccount') !== false) {
+                $missing = $paystack->missingSubaccounts($split);
+
+                if (isset($missing['car_owner']) && $carOwner->bank_code && $carOwner->account_number) {
+                    try {
+                        $newCode = $paystack->createSubaccount(
+                            $carOwner->business_name ?: $carOwner->name,
+                            $carOwner->bank_code,
+                            // account_number is stored as an integer, which drops leading zeros; NUBANs are always 10 digits
+                            str_pad((string) $carOwner->account_number, 10, '0', STR_PAD_LEFT)
+                        );
+                        Log::warning('Re-created missing Paystack subaccount for car owner', [
+                            'user_id' => $carOwner->id, 'old' => $missing['car_owner'], 'new' => $newCode,
+                        ]);
+                        $carOwner->update(['account_code' => $newCode]);
+                        unset($missing['car_owner']);
+
+                        if (!$missing) {
+                            $split = $paystack->buildSplit((float) $bookingOrder->amount, $newCode);
+                            $paystackData = $initialize($split);
+                        }
+                    } catch (Exception $e) {
+                        Log::error('Could not re-create car owner subaccount', ['user_id' => $carOwner->id, 'error' => $e->getMessage()]);
+                    }
+                }
+
+                if ($missing) {
+                    $labels = [
+                        'association' => 'ASSOCIATION_SUBACCOUNT_CODE',
+                        'app' => 'APP_SUBACCOUNT_CODE',
+                        'car_owner' => "car owner #{$carOwner->id}'s account_code",
+                    ];
+                    $details = [];
+                    foreach ($missing as $name => $code) {
+                        $details[] = "{$labels[$name]} ({$code})";
+                    }
+                    Log::error('Paystack subaccounts not found', ['missing' => $missing]);
+                    $transaction->update(['status' => 'failed', 'response_message' => 'Subaccount not found']);
+
+                    return response()->json([
+                        'responseCode' => 400,
+                        'responseMessage' => 'Failed to initialize payment',
+                        'error' => 'Paystack does not recognise: ' . implode(', ', $details)
+                            . '. Check these codes exist under the same Paystack key (test/live) the app is using.'
+                    ], 400);
+                }
+            }
+
+            if (($paystackData['status'] ?? false) === true) {
+                return response()->json([
+                    'responseCode' => 201,
+                    'responseMessage' => $message,
+                    'data' => [
+                        'booking_order' => $bookingOrder,
+                        'transaction' => $transaction,
+                        'payment' => [
+                            'amount' => $split['base'] / 100,
+                            'vat' => $split['vat'] / 100,
+                            'total' => $split['total'] / 100,
+                            'authorization_url' => $paystackData['data']['authorization_url'],
+                            'access_code' => $paystackData['data']['access_code'],
+                            'reference' => $paystackData['data']['reference']
+                        ]
+                    ]
+                ], 201);
+            }
+
+            $transaction->update(['status' => 'failed', 'response_message' => $paystackData['message'] ?? 'Unknown error']);
+
+            return response()->json([
+                'responseCode' => 400,
+                'responseMessage' => 'Failed to initialize payment',
+                'error' => $paystackData['message'] ?? 'Unknown error'
+            ], 400);
+        } catch (Exception $e) {
+            return response()->json([
+                'responseCode' => 422,
+                'responseMessage' => 'Error initializing payment',
+                'error' => $e->getMessage()
+            ], 422);
+        }
+    }
+
+    /**
+     * Pay for an existing unpaid booking (e.g. from the "pending bookings" list in the app).
+     * Returns the same response as booking(). The app still confirms the payment
+     * afterwards through /api/v1/transaction/update.
+     *
+     * POST /api/v1/booking/pay  { booking_id }
+     */
+    public function pay(Request $request)
+    {
+        try {
+            $request->validate(['booking_id' => ['required', 'integer']]);
+
+            $booking = BookingOrder::with('vehicle')->find($request->booking_id);
+
+            if (!$booking) {
+                return response()->json(['responseCode' => 404, 'responseMessage' => 'Booking not found'], 404);
+            }
+
+            // Only the booking's owner may pay for it
+            $authUser = auth('api')->user();
+            if ($authUser && (int) $authUser->id !== (int) $booking->user_id) {
+                return response()->json(['responseCode' => 403, 'responseMessage' => 'You can only pay for your own bookings'], 403);
+            }
+
+            if ((int) $booking->payment_status === 1) {
+                return response()->json(['responseCode' => 409, 'responseMessage' => 'This booking has already been paid for'], 409);
+            }
+
+            if ((int) $booking->status !== BookingReport::PENDING) {
+                return response()->json(['responseCode' => 409, 'responseMessage' => 'This booking can no longer be paid for'], 409);
+            }
+
+            if ($booking->type !== 'booking') {
+                return response()->json(['responseCode' => 422, 'responseMessage' => 'Only vehicle bookings can be paid for this way'], 422);
+            }
+
+            $customer = User::find($booking->user_id);
+            $vehicle = $booking->vehicle;
+            $carOwner = $vehicle ? User::find($vehicle->user_id) : null;
+
+            if (!$customer || !$vehicle || !$carOwner) {
+                return response()->json(['responseCode' => 400, 'responseMessage' => 'Booking is missing its customer, vehicle or car owner'], 400);
+            }
+
+            if (empty($carOwner->account_code)) {
+                return response()->json([
+                    'responseCode' => 400,
+                    'responseMessage' => 'Car owner has no payout account set up',
+                    'error' => 'Car owner has no Paystack subaccount'
+                ], 400);
+            }
+
+            $paystack = new PaystackService();
+
+            // An earlier attempt may have been paid without the app confirming it.
+            // Check before charging again, and tidy up attempts Paystack says were abandoned.
+            $earlier = Transaction::where('booking_order_id', $booking->id)->where('status', 'pending')->latest('id')->limit(5)->get();
+            foreach ($earlier as $old) {
+                $data = $paystack->verifyTransaction($old->transaction_id);
+
+                if (($data['status'] ?? null) === 'success') {
+                    $old->update([
+                        'response_code' => $data['response_code'] ?? 99,
+                        'response_message' => $data['gateway_response'] ?? 'Successful',
+                        'raw_json' => json_encode($data),
+                        'status' => 'success',
+                    ]);
+                    $booking->update(['payment_status' => 1]);
+
+                    return response()->json([
+                        'responseCode' => 409,
+                        'responseMessage' => 'This booking has already been paid for',
+                        'data' => ['transaction' => $old, 'booking_order' => $booking->fresh()]
+                    ], 409);
+                }
+
+                if (in_array($data['status'] ?? null, ['abandoned', 'failed'], true)) {
+                    $old->update(['status' => $data['status']]);
+                }
+            }
+
+            try {
+                // Priced afresh, so current VAT and split settings apply
+                $split = $paystack->buildSplit((float) $booking->amount, $carOwner->account_code);
+            } catch (Exception $e) {
+                Log::error('Booking split configuration error', ['error' => $e->getMessage()]);
+                return response()->json([
+                    'responseCode' => 500,
+                    'responseMessage' => 'Payment split is not configured',
+                    'error' => $e->getMessage()
+                ], 500);
+            }
+
+            return $this->startPayment($booking, $carOwner, $customer, $split, 'Payment initialized. Proceed to payment.');
         } catch (ValidationException $e) {
             return response()->json([
                 'errors' => $e->errors(),
