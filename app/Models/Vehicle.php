@@ -70,6 +70,30 @@ class Vehicle extends Model
             });
     } 
 
+    public function ratings()
+    {
+        return $this->hasMany(Rating::class);
+    }
+
+    /**
+     * Adds ratings_count and ratings_avg_rating to the query.
+     */
+    public function scopeWithRatingSummary($query)
+    {
+        return $query->withCount('ratings')->withAvg('ratings', 'rating');
+    }
+
+    /**
+     * Tidy the summary columns added by scopeWithRatingSummary: average rounded to
+     * one decimal, 0 when there are no ratings yet.
+     */
+    public function normalizeRatingSummary()
+    {
+        $this->ratings_avg_rating = round((float) $this->ratings_avg_rating, 1);
+
+        return $this;
+    }
+
     public function category()
     {
         return $this->belongsTo(Category::class);

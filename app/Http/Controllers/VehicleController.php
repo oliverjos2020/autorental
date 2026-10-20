@@ -16,7 +16,7 @@ class VehicleController extends Controller
             $limit = $request->input('limit', 50);
             $page = $request->input('page', 1);
 
-            $query = Vehicle::with([
+            $query = Vehicle::withRatingSummary()->with([
                 'photos',
                 'user:id,bank_code,account_number,percentage_charge,account_code',
                 'priceSetup.durationRelation:id,item',
@@ -49,6 +49,7 @@ class VehicleController extends Controller
 
             // Process the data
             foreach ($paginated->items() as $vehicle) {
+                $vehicle->normalizeRatingSummary();
                 $priceSetup = $vehicle->priceSetup;
                 if (!$priceSetup) continue;
 
@@ -88,7 +89,7 @@ class VehicleController extends Controller
             // Default limit
             $limit = $request->input('limit', 20);
 
-            $query = Vehicle::with([
+            $query = Vehicle::withRatingSummary()->with([
                 'station:id,slug,location_id:id',
                 'station.location:id,longitude,latitude',
                 'photos',
@@ -114,7 +115,7 @@ class VehicleController extends Controller
             $query->where('on_trip', 0)->orderBy('created_at', 'desc');
 
             // Get the results with the limit
-            $data = $query->limit($limit)->get();
+            $data = $query->limit($limit)->get()->each->normalizeRatingSummary();
 
             return response()->json([
                 'responseCode' => 200,
@@ -140,10 +141,13 @@ class VehicleController extends Controller
                     'responseCode' => 400,
                 ], 400);
             }
-            $data = Vehicle::with('photos')->find($vehID);
+            $data = Vehicle::withRatingSummary()
+                ->with(['photos', 'ratings' => fn ($q) => $q->latest()->with('user:id,name,passport')])
+                ->find($vehID);
             if (!$data) {
                 return response()->json(['responseCode' => 404, 'responseMessage' => 'Vehicle not found'], 404);
             }
+            $data->normalizeRatingSummary();
 
             return response()->json(['data' => $data], 200);
         } catch (Exception $e) {
