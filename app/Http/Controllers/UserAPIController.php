@@ -89,6 +89,7 @@ class UserAPIController extends Controller
         try{
             $request->validate([
                 'user_id' => 'required',
+                'phone_no' => 'required|unique:users',
                 'passport' => 'required|file|mimes:jpg,png,jpeg|max:300'
             ]);
 
@@ -99,14 +100,12 @@ class UserAPIController extends Controller
             }
 
             User::where('id', $request->user_id)->update([
-                'passport' => '/storage/'. $passport?? null,
+                'passport' => '/storage/'. $passport ?? null,
+                'phone_no' => $request->phone_no ?? null
             ]);
             return response()->json([
                'responseCode' => 200,
-               'responseMessage' => 'Profile updated successfully',
-               'data' =>[
-                            'passport' => '/storage/'. $passport
-                        ]
+               'responseMessage' => 'Profile updated successfully'
             ], 200);
         } catch (ValidationException $e) {
             return response()->json([
