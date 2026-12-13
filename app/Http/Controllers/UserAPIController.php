@@ -44,7 +44,7 @@ class UserAPIController extends Controller
             $request->validate([
                 'name' => ['required', 'string', 'max:255'],
                 'email' => ['required', 'string', 'email', 'max:255', 'unique:users'],
-                'phone_no' => ['required'],
+                'phone_no' => ['sometimes'],
                 // 'nin' => ['required'],
                 'password' => ['required', 'confirmed', Rules\Password::defaults()]
             ]);
@@ -53,7 +53,7 @@ class UserAPIController extends Controller
             $user = User::create([
                 'name' => $request->name,
                 'email' => $request->email,
-                'phone_no' => $request->phone_no,
+                'phone_no' => $request->phone_no ?? null,
                 'password' => Hash::make($request->password),
                 'role_id' => $roleId,
                 'nin' => $request->nin,
